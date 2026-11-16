@@ -1,0 +1,8 @@
+{
+  "name": "photoshop-mcp-runtime",
+  "private": true,
+  "dependencies": {
+    "@alisaitteke/photoshop-mcp": "1.7.38"
+  },
+  "type": "module"
+}

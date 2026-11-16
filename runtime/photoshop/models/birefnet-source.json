@@ -1,0 +1,9 @@
+{
+  "weights": "BiRefNet Lite fp32 ONNX",
+  "model_license": "MIT",
+  "commit": "d5eb86b285050571524bfd6fc5e1eaca00e90e27",
+  "sha256": "64d1639bf303f8d8e6e4661ceb22d9bbf86d62209fd44ffbd765d6b5e55e37bb",
+  "size": 222499721,
+  "upstream": "https://huggingface.co/ZhengPeng7/BiRefNet_lite",
+  "conversion": "https://huggingface.co/onnx-community/BiRefNet_lite-ONNX/blob/d5eb86b285050571524bfd6fc5e1eaca00e90e27/onnx/model.onnx"
+}
