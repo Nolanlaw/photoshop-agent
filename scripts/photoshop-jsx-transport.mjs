@@ -1,6 +1,6 @@
 // Retain the pinned upstream Photoshop tools; replace only the COM dispatcher.
 import { execFile, spawn } from 'node:child_process';
-import { mkdir, open, readFile, unlink, writeFile } from 'node:fs/promises';
+import { mkdir, open, readFile, rename, unlink, writeFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { randomUUID } from 'node:crypto';
@@ -10,11 +10,8 @@ import { prefixExtendScriptBom } from '../runtime/photoshop/node_modules/@alisai
 
 const exec = promisify(execFile);
 const delay = ms => new Promise(resolve => setTimeout(resolve,ms));
-const stateDirectory = process.env.CREATIVE_PS_TRANSPORT_DIR ||
-  (process.env.LOCALAPPDATA ? join(process.env.LOCALAPPDATA, 'CreativeAgent', 'Photoshop', 'transport') :
-    fileURLToPath(new URL('../runtime/photoshop/transport/', import.meta.url)));
-export const DEFAULT_PHOTOSHOP_PATH = process.env.PHOTOSHOP_PATH ||
-  join(process.env.ProgramFiles || 'C:/Program Files', 'Adobe', 'Adobe Photoshop 2025', 'Photoshop.exe');
+const stateDirectory = fileURLToPath(new URL('../runtime/photoshop/transport/',import.meta.url));
+export const DEFAULT_PHOTOSHOP_PATH = 'C:/Program Files/Adobe/Adobe Photoshop 2025/Photoshop.exe';
 
 async function readOptional(path) {
   try { return await readFile(path,'utf8'); } catch(e) {
@@ -30,20 +27,27 @@ export function isPidAlive(pid) {
   try { process.kill(pid,0); return true; } catch(error) { return error.code !== 'ESRCH'; }
 }
 
-export async function checkPhotoshopRunning(path=DEFAULT_PHOTOSHOP_PATH) {
-  if (process.platform !== 'win32') return false;
+export async function probePhotoshopIdentity(path=DEFAULT_PHOTOSHOP_PATH) {
+  if (process.platform !== 'win32') return null;
   const exe=join(process.env.SystemRoot || 'C:\\Windows','System32','WindowsPowerShell','v1.0','powershell.exe');
   const script=[
+    "$ErrorActionPreference='Stop'",
     '$session=(Get-Process -Id $PID).SessionId',
     "$p=@(Get-CimInstance Win32_Process -Filter \"Name = 'Photoshop.exe'\" | Where-Object {$_.SessionId -eq $session})",
-    'if ($p.Count -eq 1 -and $p[0].ExecutablePath -ieq $env:CREATIVE_PS_TARGET) {"ready"}'
-  ].join('; ');
+    'if ($p.Count -eq 1 -and $p[0].ExecutablePath -and [IO.Path]::GetFullPath($p[0].ExecutablePath) -ieq $env:CREATIVE_PS_TARGET) {',
+    '  @{pid=[int]$p[0].ProcessId; creationDate=$p[0].CreationDate.ToUniversalTime().ToString("o")} | ConvertTo-Json -Compress',
+    '}'
+  ].join('\n');
   try {
     const {stdout}=await exec(exe,['-NoLogo','-NoProfile','-NonInteractive','-EncodedCommand',Buffer.from(script,'utf16le').toString('base64')],{
       env:{...process.env,CREATIVE_PS_TARGET:resolve(path)},windowsHide:true,timeout:6000
     });
-    return stdout.trim()==='ready';
-  } catch { return false; }
+    return stdout.trim() ? JSON.parse(stdout) : null;
+  } catch { return null; }
+}
+
+export async function checkPhotoshopRunning(path=DEFAULT_PHOTOSHOP_PATH) {
+  return Boolean(await probePhotoshopIdentity(path));
 }
 
 export function buildRunnerJsx(scriptPath, receiptPath) {
@@ -78,12 +82,30 @@ export class PhotoshopNativeJsxTransport {
     this.quarantineFile=options.quarantineFile || join(this.state,'pending.json');
     this.mockRunner=options.mockRunner;
     this.mockRunning=options.mockRunning;
+    this.probeIdentity=options.probeIdentity ?? probePhotoshopIdentity;
+    this.pidAlive=options.isPidAlive ?? isPidAlive;
+    this.probeCacheTtlMs=options.probeCacheTtlMs ?? 3000;
+    if (!Number.isSafeInteger(this.probeCacheTtlMs) || this.probeCacheTtlMs<0) {
+      throw new RangeError('probeCacheTtlMs must be a non-negative integer');
+    }
+    this.hostIdentity=null;
+    this.lastLateReceiptFile=join(this.state,'last-late-receipt.txt');
     this.pollIntervalMs=options.pollIntervalMs || 40;
     this.quarantine=null;
   }
   async isRunning() { return this.isPhotoshopRunning(); }
   async isPhotoshopRunning() {
-    return this.mockRunning==null ? checkPhotoshopRunning(this.photoshopPath) : Boolean(this.mockRunning);
+    if (this.mockRunning!=null) return Boolean(this.mockRunning);
+    const target=resolve(this.photoshopPath);
+    const cached=this.hostIdentity;
+    if (cached?.target===target && cached.expiresAt>performance.now() && this.pidAlive(cached.pid)) return true;
+    this.hostIdentity=null;
+    const identity=await this.probeIdentity(target);
+    if (!Number.isSafeInteger(identity?.pid) || identity.pid<1 || !identity.creationDate) return false;
+    if (this.probeCacheTtlMs>0) {
+      this.hostIdentity={...identity,target,expiresAt:performance.now()+this.probeCacheTtlMs};
+    }
+    return true;
   }
   async ensureConnection() {
     if (!await this.isPhotoshopRunning()) throw new Error('Photoshop is not running as the single ready 2025 instance in this desktop session');
@@ -95,30 +117,59 @@ export class PhotoshopNativeJsxTransport {
     await mkdir(dirname(this.lockFile),{recursive:true});
     const deadline=Date.now()+timeout+15000;
     while(Date.now()<deadline) {
-      let handle;
-      try { handle=await open(this.lockFile,'wx'); }
-      catch(error) {
-        if(error.code!=='EEXIST') throw error;
-        const current=await readOptional(this.lockFile);
-        if(current) {
-          let holder;
-          try { holder=JSON.parse(current); } catch { /* in-progress initialization */ }
-          if(holder?.pid && !isPidAlive(holder.pid)) {
-            throw new Error('A stopped process owns the Photoshop lock; reconcile the last native receipt before releasing '+this.lockFile);
-          }
-        }
-        await delay(this.pollIntervalMs);
-        continue;
+      if(await this.tryAcquireLock(requestId)) return;
+      const holder=await this.inspectLock();
+      if(holder?.state==='stopped') {
+        throw new Error('A stopped process owns the Photoshop lock; reconcile the last native receipt before releasing '+this.lockFile);
       }
-      try { await handle.writeFile(JSON.stringify({pid:process.pid,requestId}),'utf8'); }
-      finally { await handle.close(); }
-      return;
+      await delay(this.pollIntervalMs);
     }
     throw new Error('Photoshop is busy; no JSX was sent');
   }
+
+  async tryAcquireLock(requestId) {
+    let handle;
+    try { handle=await open(this.lockFile,'wx'); }
+    catch(error) {
+      if(error.code==='EEXIST') return false;
+      throw error;
+    }
+    try { await handle.writeFile(JSON.stringify({pid:process.pid,requestId}),'utf8'); }
+    finally { await handle.close(); }
+    return true;
+  }
+
+  async inspectLock() {
+    const text=await readOptional(this.lockFile);
+    if (text===null) return null;
+    try {
+      const {pid, requestId}=JSON.parse(text);
+      if (Number.isSafeInteger(pid) && pid>0 && typeof requestId==='string') {
+        return {pid, requestId, state:isPidAlive(pid) ? 'active' : 'stopped'};
+      }
+    } catch (error) {
+      if (!(error instanceof SyntaxError || error instanceof TypeError)) throw error;
+    }
+    return {state:'unreadable'};
+  }
+
+  async releaseLock(requestId) {
+    const holder=await this.inspectLock();
+    if (holder?.requestId===requestId) await remove(this.lockFile);
+  }
+
   async getPending() {
     const text=await readOptional(this.quarantineFile);
-    return text===null ? null : JSON.parse(text);
+    if (text===null) return null;
+    const info=JSON.parse(text);
+    const id=info?.requestId;
+    const paths={scriptPath:'-script.jsx',runnerPath:'-runner.jsx',receiptPath:'-receipt.txt'};
+    if (typeof id!=='string' || !/^[a-f0-9-]{36}$/i.test(id) ||
+        Object.entries(paths).some(([key,suffix])=>typeof info[key]!=='string' ||
+          resolve(info[key])!==resolve(this.state,id+suffix))) {
+      throw new SyntaxError('Invalid Photoshop pending record');
+    }
+    return info;
   }
   isQuarantined() { return this.quarantine!==null; }
   async setQuarantine(info) {
@@ -143,8 +194,61 @@ export class PhotoshopNativeJsxTransport {
     const raw=await readOptional(this.quarantine.receiptPath);
     if(raw===null) return {ok:false};
     const result=raw.trim();
-    await clearWithResult(this,result);
+    await this.persistLateReceipt(result);
     return result.startsWith('ERROR:') ? {ok:true,error:result} : {ok:true,result:parseExtendScriptPayload(result)};
+  }
+
+  async inspectPending() {
+    const lock=await this.inspectLock();
+    let pending=null;
+    let pending_error=null;
+    try { pending=await this.getPending(); }
+    catch(error) {
+      if (!(error instanceof SyntaxError)) throw error;
+      pending_error=error.message;
+    }
+    return {
+      pending, lock, pending_error,
+      receipt_ready:pending!==null && await readOptional(pending.receiptPath)!==null,
+      last_late_receipt:await readOptional(this.lastLateReceiptFile),
+    };
+  }
+
+  async reconcilePending({consume=false}={}) {
+    const observed=await this.inspectPending();
+    if (!consume || !observed.receipt_ready) return {...observed,consumed:false};
+    // The same lock protects dispatch and receipt consumption.
+    const id=randomUUID();
+    if (observed.lock || !await this.tryAcquireLock(id)) {
+      return {...observed,consumed:false,reason:'transport_locked'};
+    }
+    let consumed=false;
+    let receipt=null;
+    try {
+      this.quarantine=await this.getPending();
+      if (this.quarantine?.requestId===observed.pending.requestId) {
+        const raw=await readOptional(this.quarantine.receiptPath);
+        if (raw!==null) {
+          receipt=raw.trim();
+          await this.persistLateReceipt(receipt);
+          consumed=true;
+        }
+      }
+    } finally {
+      await this.releaseLock(id);
+    }
+    return {...await this.inspectPending(),consumed,receipt};
+  }
+
+  async persistLateReceipt(value) {
+    const staged=this.lastLateReceiptFile+'.'+randomUUID()+'.partial';
+    try {
+      await writeFile(staged,value,{encoding:'utf8',flag:'wx'});
+      await rename(staged,this.lastLateReceiptFile);
+    } finally {
+      await remove(staged);
+    }
+    await this.clearQuarantine({force:true});
   }
 
   async execute(script,timeout) {
@@ -152,8 +256,10 @@ export class PhotoshopNativeJsxTransport {
     const id=randomUUID();
     const pending={requestId:id,scriptPath:join(this.state,id+'-script.jsx'),
                    runnerPath:join(this.state,id+'-runner.jsx'),receiptPath:join(this.state,id+'-receipt.txt')};
-    await this.acquireLock(id,budget);
+    let locked=false;
     try {
+      await this.acquireLock(id,budget);
+      locked=true;
       this.quarantine=await this.getPending();
       if(this.quarantine) {
         const previous=this.quarantine;
@@ -191,16 +297,12 @@ export class PhotoshopNativeJsxTransport {
         await delay(this.pollIntervalMs);
       }
       throw new Error('Script execution timeout: the Photoshop edit may already have run. Reconcile '+pending.receiptPath+'; no automatic retry.');
+    } catch(error) {
+      this.hostIdentity=null;
+      throw error;
     } finally {
-      const current=await readOptional(this.lockFile);
-      if(current!==null && JSON.parse(current).requestId===id) await remove(this.lockFile);
+      if (locked) await this.releaseLock(id);
     }
   }
 }
 
-async function clearWithResult(transport,value) {
-  // Persist late readout separately so a lost MCP process has a durable result
-  // to inspect on recovery. It never resubmits the timed-out write.
-  await writeFile(join(transport.state,'last-late-receipt.txt'),value,'utf8');
-  await transport.clearQuarantine({force:true});
-}

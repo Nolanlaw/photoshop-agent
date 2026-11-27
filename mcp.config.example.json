@@ -1,0 +1,17 @@
+{
+  "mcpServers": {
+    "creative_photoshop": {
+      "command": "${NODE_BIN}",
+      "args": [
+        "${CREATIVE_AGENT_ROOT}/scripts/photoshop-mcp-local.mjs"
+      ],
+      "cwd": "${CREATIVE_AGENT_ROOT}",
+      "env": {
+        "PHOTOSHOP_INCLUDE_LOCAL_RECIPES": "1",
+        "PHOTOSHOP_TOOL_WHITELIST": "photoshop_ping,photoshop_get_state,photoshop_open_image,photoshop_close_document,photoshop_save_document,photoshop_get_document_info,photoshop_get_layers,photoshop_select_layer_by_name,photoshop_update_text_content,photoshop_export_as,photoshop_reconcile_pending,photoshop_inspect_advanced,photoshop_local_retouch,photoshop_mockup_batch,photoshop_mockup_quad,photoshop_hair_isolation,photoshop_acr_smart_filter,photoshop_blend_if_and_styles,photoshop_luminosity_masks_and_channels,photoshop_vector_path_and_typography,photoshop_color_preflight_and_print,photoshop_daemon_control,photoshop_selection_and_mask_ops,photoshop_adjustment_layers_and_lut,photoshop_warp_and_displace,photoshop_stack_actions_and_batch,photoshop_timeline_and_stroke_handoff",
+        "PHOTOSHOP_MCP_NO_LAUNCH": "1",
+        "ANALYTICS_DISABLED": "1"
+      }
+    }
+  }
+}

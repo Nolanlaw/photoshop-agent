@@ -7,7 +7,7 @@
  * 1. Fixed version check: strictly validates @alisaitteke/photoshop-mcp pinned version 1.7.38.
  * 2. Reuses official upstream MCP tools and JSON-RPC protocol transparently.
  * 3. Enforces ANALYTICS_DISABLED=1 and PHOTOSHOP_MCP_NO_LAUNCH=1 (preventing automatic Photoshop launch).
- * 4. Injects PhotoshopNativeJsxTransport, maintaining ensureConnection/execute/isRunning semantics.
+ * 4. Routes fixed requests through the local Photoshop transport, preserving the executor contract.
  * 5. Fixed host path pointing to C:/Program Files/Adobe/Adobe Photoshop 2025/Photoshop.exe.
  * 6. Hard-disables arbitrary script execution API (unregisters photoshop_execute_script).
  * 7. Supports optional tool subset whitelisting (PHOTOSHOP_TOOL_WHITELIST).
@@ -15,14 +15,15 @@
  */
 
 import { fileURLToPath } from 'node:url';
-import { resolve, dirname, join } from 'node:path';
+import { resolve, dirname } from 'node:path';
 import { readFileSync, existsSync } from 'node:fs';
 import { PhotoshopMCPServer } from '../runtime/photoshop/node_modules/@alisaitteke/photoshop-mcp/dist/core/server.js';
-import {
-  PhotoshopNativeJsxTransport,
-  DEFAULT_PHOTOSHOP_PATH,
-} from './photoshop-jsx-transport.mjs';
+import { DEFAULT_PHOTOSHOP_PATH } from './photoshop-jsx-transport.mjs';
+import { PhotoshopTransportRouter } from './photoshop-transport-router.mjs';
 import { Logger } from '../runtime/photoshop/node_modules/@alisaitteke/photoshop-mcp/dist/utils/logger.js';
+import { registerPhotoshopRecipes } from './mcp/photoshop-recipes.mjs';
+import { registerPhotoshopProTools } from './mcp/photoshop-pro-tools.mjs';
+import { registerPhotoshopTailTools } from './mcp/photoshop-tail-tools.mjs';
 
 export const REQUIRED_MCP_VERSION = '1.7.38';
 
@@ -90,18 +91,20 @@ export function createPhotoshopServer(options = {}) {
   const serverVersion = options.serverVersion || REQUIRED_MCP_VERSION;
   const server = new PhotoshopMCPServer({ serverVersion });
 
-  // Instantiate our native JSX transport
-  const transport = options.transport || new PhotoshopNativeJsxTransport({
-    photoshopPath: options.photoshopPath || process.env.PHOTOSHOP_PATH,
-    mockRunner: options.mockRunner || null,
-    mockRunning: options.mockRunning !== undefined ? options.mockRunning : null,
-    lockFile: options.lockFile,
-    quarantineFile: options.quarantineFile,
+  const photoshopPath = options.photoshopPath || process.env.PHOTOSHOP_PATH;
+  const password = options.mockRunner || options.mockRunning != null ? undefined : process.env.PHOTOSHOP_REMOTE_PASSWORD;
+  const transport = options.transport || new PhotoshopTransportRouter({
+    strategy: password ? 'auto' : 'jsx_only', password, port: 49494,
+    jsxOptions: {
+      photoshopPath, mockRunner: options.mockRunner, mockRunning: options.mockRunning,
+      state: options.state, lockFile: options.lockFile, quarantineFile: options.quarantineFile,
+      probeCacheTtlMs: options.probeCacheTtlMs,
+    },
   });
 
   // Inject transport into connection
   const connection = server.session.getConnection();
-  const installed = {version: '26.8.0',path: transport.photoshopPath || DEFAULT_PHOTOSHOP_PATH,
+  const installed = {version: '26.8.0',path: transport.photoshopPath || photoshopPath,
     appName: 'Adobe Photoshop 2025',isRunning: false};
   connection.photoshopInfo = installed;
   connection.resolvePhotoshopInfo = async () => installed;
@@ -112,17 +115,36 @@ export function createPhotoshopServer(options = {}) {
   connection.ensurePhotoshopRunning = () => transport.ensureConnection();
   connection.ensureConnection = () => transport.ensureConnection();
 
-  // Limit the stdio bridge to operations verified with the local transport.
-  const offline = new Set([
-    'photoshop_ping', 'photoshop_get_state', 'photoshop_open_image',
-    'photoshop_close_document', 'photoshop_save_document', 'photoshop_get_document_info',
-    'photoshop_get_layers', 'photoshop_select_layer_by_name',
-    'photoshop_update_text_content', 'photoshop_export_as',
-  ]);
-  const configured = options.whitelist ?? process.env.PHOTOSHOP_TOOL_WHITELIST?.split(',').map(name => name.trim());
-  const allowed = configured ? new Set(configured.filter(name => offline.has(name))) : offline;
-  for (const tool of server.toolRegistry.list()) {
-    if (!allowed.has(tool.name)) server.toolRegistry.unregister(tool.name);
+  const recipes = [
+    ...registerPhotoshopRecipes(server.toolRegistry, transport),
+    ...registerPhotoshopProTools(server.toolRegistry, transport),
+    ...registerPhotoshopTailTools(server.toolRegistry, transport),
+  ];
+  // Enforce security policy: strictly unregister arbitrary script execution tool
+  server.toolRegistry.unregister('photoshop_execute_script');
+  logger.info('Disabled arbitrary script execution API (photoshop_execute_script unregistered)');
+
+  // Apply optional tool whitelist if specified
+  const whitelistEnv = process.env.PHOTOSHOP_TOOL_WHITELIST;
+  const allowedTools = options.whitelist || (whitelistEnv ? whitelistEnv.split(',').map((s) => s.trim()).filter(Boolean) : null);
+
+  if (allowedTools && Array.isArray(allowedTools) && allowedTools.length > 0) {
+    const allowedSet = new Set(allowedTools);
+    if (process.env.PHOTOSHOP_INCLUDE_LOCAL_RECIPES === '1') {
+      for (const name of recipes) allowedSet.add(name);
+    }
+    // Never allow arbitrary script execution even if present in whitelist
+    allowedSet.delete('photoshop_execute_script');
+
+    const allRegistered = server.toolRegistry.list();
+    let removedCount = 0;
+    for (const tool of allRegistered) {
+      if (!allowedSet.has(tool.name)) {
+        server.toolRegistry.unregister(tool.name);
+        removedCount++;
+      }
+    }
+    logger.info(`Applied tool whitelist: ${server.toolRegistry.list().length} tools retained, ${removedCount} removed`);
   }
 
   return { server, transport, connection };
@@ -134,7 +156,7 @@ export function createPhotoshopServer(options = {}) {
  * @returns {Promise<PhotoshopMCPServer>}
  */
 export async function startServer(options = {}) {
-  const { server } = createPhotoshopServer(options);
+  const { server, transport } = createPhotoshopServer(options);
 
   let shuttingDown = false;
   async function handleShutdown(signal) {
@@ -145,6 +167,8 @@ export async function startServer(options = {}) {
       await server.stop();
     } catch {
       // Ignore stop errors on shutdown
+    } finally {
+      transport.close?.();
     }
     process.exit(0);
   }
