@@ -8,7 +8,7 @@
 [![Release](https://img.shields.io/badge/Release-v0.2.0-2da44e?style=flat-square)](https://github.com/Nolanlaw/photoshop-agent/releases/tag/v0.2.0)
 [![Host](https://img.shields.io/badge/Photoshop-2025%20(26.8.0%2B)-31a8ff?style=flat-square)](https://www.adobe.com/products/photoshop.html)
 [![Live E2E](https://img.shields.io/badge/Live%20Reopen%20E2E-13%2F13%20PASS-2da44e?style=flat-square)](#verified-real-host-benchmarks)
-[![License](https://img.shields.io/badge/License-All%20Rights%20Reserved-6e7781?style=flat-square)](LICENSE)
+[![Apache License 2.0](https://img.shields.io/badge/License-Apache%202.0-blue?style=flat-square)](LICENSE)
 
 **English** · [简体中文](README.zh-CN.md) · [Changelog](CHANGELOG.md) · [Agent Skill](SKILL.md)
 
@@ -54,9 +54,8 @@ flowchart LR
 
 ---
 
-## Visual Demo (Pre-Public Media Slot)
+## Planned demos
 
-> _Repository is currently **Private**. Before any public release, drop 2–3 real before/after comparisons or 15-second recordings here:_
 > - `docs/media/demo-acr-blend-if.gif` — 16-bit ACR Smart Filter + Blend If + reopen readback
 > - `docs/media/demo-hair-retouch.png` — 16-bit frequency separation & BiRefNet hair matte 100% crop comparison
 > - `docs/media/demo-mockup-batch.gif` — Smart Object perspective quad & batch SKU export
@@ -170,9 +169,10 @@ node scripts/spikes/live-e2e-photoshop.mjs --out-dir ./runs/live-ps
 
 - [ ] Real heavy studio asset end-to-end showcase (32-bit EXR, CMYK print proof, 16-bit portrait retouch 100% crops)
 - [ ] Cross-app real-host pipeline (`Lightroom Classic ↔ Photoshop ↔ DaVinci Resolve`) with visual-servo grading loop
-- [ ] One-line installer & GitHub Actions CI workflow prior to public release
+- [ ] One-line installer & GitHub Actions CI workflow
 
 ## Third-Party Notices & License
 
 - Third-party open-source dependencies (MIT) are documented in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) and `licenses/`.
-- Original code in this private repository is currently **All Rights Reserved** — see [LICENSE](LICENSE).
+- Copyright (c) 2026 Nolanlaw. The project’s original code and documentation are licensed under the [Apache License 2.0](LICENSE).
+- Adobe Photoshop, third-party components and model weights remain subject to their own licenses.
